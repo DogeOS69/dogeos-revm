@@ -1,6 +1,6 @@
 use revm::precompile::{
     bn254::{self, run_pair, PAIR_ELEMENT_LEN},
-    PrecompileError, PrecompileResult,
+    EthPrecompileResult, PrecompileHalt,
 };
 
 pub mod pair {
@@ -17,16 +17,18 @@ pub mod pair {
 
     /// The Bn254 pair precompile with BERNOULLI input rules.
     pub const BERNOULLI: Precompile =
-        Precompile::new(PrecompileId::Bn254Pairing, addresses::BN254_PAIRING, bernoulli_run);
+        Precompile::new(PrecompileId::Bn254Pairing, addresses::BN254_PAIRING, bernoulli_precompile);
+
+    revm::precompile::eth_precompile_fn!(bernoulli_precompile, bernoulli_run);
 
     /// The bernoulli Bn254 pair precompile implementation.
     ///
     /// # Errors
-    /// - `PrecompileError::Other("BN128PairingInputOverflow: input overflow".into())` if the input
+    /// - `PrecompileHalt::Other("BN128PairingInputOverflow: input overflow".into())` if the input
     ///   length is greater than 768 bytes.
-    fn bernoulli_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
+    fn bernoulli_run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
         if input.len() > BERNOULLI_LEN_LIMIT * PAIR_ELEMENT_LEN {
-            return Err(PrecompileError::Other("BN128PairingInputOverflow: input overflow".into()));
+            return Err(PrecompileHalt::Other("BN128PairingInputOverflow: input overflow".into()));
         }
         run_pair(input, ISTANBUL_PAIR_PER_POINT, ISTANBUL_PAIR_BASE, gas_limit)
     }

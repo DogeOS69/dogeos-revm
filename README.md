@@ -14,22 +14,45 @@ The goal of scroll-revm is to provide a flexible and maintainable solution for i
 
 ## Rust toolchains
 
-CI uses Rust **1.93.0** for Clippy, documentation, feature checks, and the RISC-V
-`no_std` check, matching the `dogeos-reth` execution-node CI. Tests run on 1.93.0,
-**1.96.1** (the SBV 1.96 host toolchain), and **nightly-2026-03-17** (the
-`zkvm-prover` toolchain). Rustfmt also uses nightly-2026-03-17.
+CI uses Rust **1.99.1** for Clippy, documentation, feature checks, and the RISC-V
+`no_std` check. Tests also run on 1.99.1. Rustfmt uses **nightly-2026-03-17**
+for the repository's unstable formatting options. This matrix does not establish
+compatibility with downstream prover guest toolchains; those require separate
+guest builds and commitment regeneration when adopting this revision.
 
 Use these explicit versions when reproducing CI, for example:
 
 ```sh
-RUSTFLAGS=-Dwarnings cargo +1.93.0 clippy --locked --workspace --all-targets --all-features
-cargo +1.93.0 test --locked --all-features
+RUSTFLAGS=-Dwarnings cargo +1.99.1 clippy --locked --workspace --all-targets --all-features
+cargo +1.99.1 test --locked --all-features
 cargo +nightly-2026-03-17 fmt --all --check
 ```
 
 Update the pins deliberately when the consuming repositories change toolchains;
 floating `stable` or `nightly` channels can introduce new lints independently of
 the execution/prover build environments.
+
+## Reth v2.8.1 compatibility
+
+The adapter pins `revm 43.0.3`, `revm-primitives 43.0.0`, `revm-inspector 43.0.3`,
+and `alloy-evm 0.39.0` (Alloy 2; Rust 1.94.1 minimum). All Scroll fork mappings,
+gas prices, and activation boundaries are retained. Amsterdam state gas and runtime
+pricing are not enabled.
+
+Consumers must update their dependency pins together. Instruction functions now
+return `InstructionExecResult`, and static opcode costs are provided separately
+by `make_scroll_gas_table`. Precompile failures use `PrecompileOutput::halt` for
+non-fatal halts, while database failures remain fatal errors. The precompile
+provider requires Alloy's `BlockEnvironment` and a `'static` transaction type;
+`warm_addresses` returns an address set. `transfer::precompile()` returns an owned
+dynamic precompile because Alloy no longer supports cloning or globally sharing
+dynamic precompiles. Inspecting execution requires an inspector such as
+`NoOpInspector` instead of `()`.
+
+Revm now validates state and deducts the caller in `Handler::validate`, before
+`pre_execution`. The L1 oracle refresh therefore runs in the state validation hook,
+before the L1 fee balance check and deduction. L1 messages retain their entire
+execution gas budget even when their gas limit exceeds the EIP-7825 admission cap.
 
 ## TsukiV2 BLOCKHASH pricing
 

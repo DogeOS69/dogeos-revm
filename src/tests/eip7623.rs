@@ -54,14 +54,14 @@ fn test_should_charge_floor_gas_for_feynman_transaction() -> Result<(), Box<dyn 
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
     let initial_gas = handler.validate_initial_tx_gas(&mut evm)?;
-    assert_eq!(initial_gas.initial_gas, LONG_CALLDATA_INTRINSIC_GAS);
+    assert_eq!(initial_gas.initial_total_gas(), LONG_CALLDATA_INTRINSIC_GAS);
     assert_eq!(initial_gas.floor_gas, LONG_CALLDATA_FLOOR_GAS);
 
     // An ordinary (non-L1-message) transaction must charge the EIP-7623 floor in the final
     // public execution result, not only during validation.
     let ResultAndState { result, .. } = evm.transact(tx)?;
     assert!(result.is_success(), "expected success, got {result:?}");
-    assert_eq!(result.gas_used(), LONG_CALLDATA_FLOOR_GAS);
+    assert_eq!(result.tx_gas_used(), LONG_CALLDATA_FLOOR_GAS);
 
     Ok(())
 }

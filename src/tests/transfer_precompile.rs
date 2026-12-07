@@ -18,7 +18,7 @@ use revm::{
     database_interface::DBErrorMarker,
     handler::PrecompileProvider,
     interpreter::{CallInput, CallInputs, CallScheme, CallValue, InstructionResult},
-    precompile::{u64_to_address, PrecompileError, PrecompileResult},
+    precompile::{u64_to_address, PrecompileError, PrecompileHalt, PrecompileResult},
     state::{AccountInfo, Bytecode},
     Context, Database,
 };
@@ -143,6 +143,7 @@ where
     precompile.call(PrecompileInput {
         data: call.input,
         gas: call.gas,
+        reservoir: 0,
         caller: call.caller,
         value: call.value,
         target_address: call.target_address,
@@ -153,9 +154,10 @@ where
 }
 
 fn expect_other_contains(result: PrecompileResult, expected: &str) {
-    let err = result.expect_err("precompile call should fail");
+    let output = result.expect("non-fatal halt");
+    let err = output.halt_reason().expect("precompile call should fail");
     assert!(
-        matches!(&err, PrecompileError::Other(msg) if msg.contains(expected)),
+        matches!(&err, PrecompileHalt::Other(msg) if msg.contains(expected)),
         "unexpected precompile error: {err:?}"
     );
 }
@@ -178,7 +180,7 @@ fn allowed_caller_succeeds() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(59));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(48));
     Ok(())
@@ -322,9 +324,12 @@ fn insufficient_gas_oog() {
         &mut ctx,
         TransferCall { gas: TRANSFER_GAS_COST - 1, ..TransferCall::new(&input) },
     )
-    .expect_err("insufficient gas should fail");
+    .expect("non-fatal halt")
+    .halt_reason()
+    .cloned()
+    .expect("insufficient gas should fail");
 
-    assert_eq!(err, PrecompileError::OutOfGas);
+    assert_eq!(err, PrecompileHalt::OutOfGas);
 }
 
 #[test]
@@ -337,7 +342,7 @@ fn exact_gas_succeeds() -> Result<(), Box<dyn core::error::Error>> {
         TransferCall { gas: TRANSFER_GAS_COST, ..TransferCall::new(&input) },
     )?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(output.gas_used, TRANSFER_GAS_COST);
     Ok(())
 }
@@ -363,7 +368,7 @@ fn gas_used_on_revert_is_fixed() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(output.reverted);
+    assert!(output.is_revert());
     assert_eq!(output.gas_used, TRANSFER_GAS_COST);
     Ok(())
 }
@@ -413,7 +418,7 @@ fn exact_96_bytes_parses() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(7));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(16));
     Ok(())
@@ -427,7 +432,7 @@ fn nonzero_from_padding_is_ignored_by_current_parser() -> Result<(), Box<dyn cor
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(9));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(1));
     Ok(())
@@ -441,7 +446,7 @@ fn nonzero_to_padding_is_ignored_by_current_parser() -> Result<(), Box<dyn core:
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(9));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(1));
     Ok(())
@@ -454,7 +459,7 @@ fn successful_transfer_moves_balance() -> Result<(), Box<dyn core::error::Error>
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(59));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(48));
     Ok(())
@@ -467,7 +472,7 @@ fn insufficient_funds_reverts() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(output.reverted);
+    assert!(output.is_revert());
     assert_eq!(output.gas_used, TRANSFER_GAS_COST);
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(40));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(7));
@@ -481,7 +486,7 @@ fn overflow_payment_returns_reverted_result() -> Result<(), Box<dyn core::error:
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(output.reverted);
+    assert!(output.is_revert());
     assert_eq!(output.gas_used, TRANSFER_GAS_COST);
     Ok(())
 }
@@ -493,7 +498,7 @@ fn overflow_payment_keeps_both_balances() -> Result<(), Box<dyn core::error::Err
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(output.reverted);
+    assert!(output.is_revert());
     assert_eq!(output.gas_used, TRANSFER_GAS_COST);
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(10));
     assert_eq!(balance(&mut ctx, TO)?, U256::MAX - U256::from(2));
@@ -507,7 +512,7 @@ fn transfer_up_to_max_receiver_balance_succeeds() -> Result<(), Box<dyn core::er
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(7));
     assert_eq!(balance(&mut ctx, TO)?, U256::MAX);
     Ok(())
@@ -520,7 +525,7 @@ fn zero_value_transfer() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(10));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(3));
     Ok(())
@@ -533,7 +538,7 @@ fn self_transfer_from_equals_to() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(10));
     Ok(())
 }
@@ -545,7 +550,7 @@ fn full_balance_transfer() -> Result<(), Box<dyn core::error::Error>> {
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::ZERO);
     assert_eq!(balance(&mut ctx, TO)?, U256::from(13));
     Ok(())
@@ -559,7 +564,7 @@ fn transfer_is_journaled_revertible() -> Result<(), Box<dyn core::error::Error>>
 
     let output = call_transfer_precompile(&mut ctx, TransferCall::new(&input))?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(6));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(7));
 
@@ -594,7 +599,7 @@ fn direct_call_nonzero_msg_value_is_ignored_by_current_precompile(
         TransferCall { value: U256::from(1), ..TransferCall::new(&input) },
     )?;
 
-    assert!(!output.reverted);
+    assert!(output.is_success());
     assert_eq!(balance(&mut ctx, FROM)?, U256::from(8));
     assert_eq!(balance(&mut ctx, TO)?, U256::from(2));
     Ok(())
@@ -613,7 +618,7 @@ fn provider_dispatches_transfer_precompile() -> Result<(), Box<dyn core::error::
     assert!(<ScrollPrecompileProvider as PrecompileProvider<ScrollContext<InMemoryDB>>>::warm_addresses(
         &provider,
     )
-        .any(|address| address == TRANSFER_ADDRESS));
+        .contains(&TRANSFER_ADDRESS));
 
     let result = provider
         .run(
@@ -622,8 +627,10 @@ fn provider_dispatches_transfer_precompile() -> Result<(), Box<dyn core::error::
                 input: CallInput::Bytes(Bytes::from(input)),
                 return_memory_offset: 0..0,
                 gas_limit: TRANSFER_GAS_COST,
+                reservoir: 0,
+                charged_new_account_state_gas: false,
                 bytecode_address: TRANSFER_ADDRESS,
-                known_bytecode: None,
+                known_bytecode: Default::default(),
                 target_address: TRANSFER_ADDRESS,
                 caller: ALLOWED_CALLER,
                 value: CallValue::Transfer(U256::ZERO),

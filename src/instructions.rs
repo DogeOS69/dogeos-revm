@@ -6,11 +6,11 @@ use revm::{
     context_interface::{context::StateLoad, host::LoadError},
     handler::instructions::InstructionProvider,
     interpreter::{
-        _count, as_u64_saturated, as_usize_or_fail, gas,
-        instructions::instruction_table_gas_changes_spec,
+        as_u64_saturated, as_usize_or_fail, gas,
+        instructions::{gas_table_spec, instruction_table, GasTable},
         interpreter_types::{InputsTr, MemoryTr, RuntimeFlag, StackTr},
-        popn, popn_top, push, require_non_staticcall, resize_memory, Host, Instruction,
-        InstructionContext, InstructionResult, InstructionTable, InterpreterTypes,
+        popn, popn_top, push, require_non_staticcall, Host, Instruction, InstructionContext,
+        InstructionExecResult, InstructionResult, InstructionTable, InterpreterTypes,
     },
     primitives::{address, keccak256, Address, BLOCK_HASH_HISTORY, U256},
 };
@@ -23,6 +23,7 @@ const DIFFICULTY: U256 = U256::ZERO;
 /// Holds the EVM instruction table for Scroll.
 pub struct ScrollInstructions<WIRE: InterpreterTypes, HOST> {
     pub instruction_table: Rc<InstructionTable<WIRE, HOST>>,
+    pub gas_table: GasTable,
 }
 
 impl<IT, CTX> InstructionProvider for ScrollInstructions<IT, CTX>
@@ -36,6 +37,10 @@ where
     fn instruction_table(&self) -> &InstructionTable<Self::InterpreterTypes, Self::Context> {
         &self.instruction_table
     }
+
+    fn gas_table(&self) -> &GasTable {
+        &self.gas_table
+    }
 }
 
 impl<WIRE, HOST> Clone for ScrollInstructions<WIRE, HOST>
@@ -43,7 +48,7 @@ where
     WIRE: InterpreterTypes,
 {
     fn clone(&self) -> Self {
-        Self { instruction_table: self.instruction_table.clone() }
+        Self { instruction_table: self.instruction_table.clone(), gas_table: self.gas_table }
     }
 }
 
@@ -57,11 +62,21 @@ where
     }
 
     pub fn new_mainnet_with_spec(spec: ScrollSpecId) -> Self {
-        Self::new(make_scroll_instruction_table::<WIRE, HOST>(spec))
+        Self::new_with_gas_table(
+            make_scroll_instruction_table::<WIRE, HOST>(spec),
+            make_scroll_gas_table(spec),
+        )
     }
 
     pub fn new(base_table: InstructionTable<WIRE, HOST>) -> Self {
-        Self { instruction_table: Rc::new(base_table) }
+        Self::new_with_gas_table(base_table, make_scroll_gas_table(ScrollSpecId::default()))
+    }
+
+    pub fn new_with_gas_table(
+        base_table: InstructionTable<WIRE, HOST>,
+        gas_table: GasTable,
+    ) -> Self {
+        Self { instruction_table: Rc::new(base_table), gas_table }
     }
 }
 
@@ -77,20 +92,28 @@ where
 /// - `DIFFICULTY`
 /// - `CLZ`
 pub fn make_scroll_instruction_table<WIRE: InterpreterTypes, HOST: ScrollContextTr>(
-    spec: ScrollSpecId,
+    _spec: ScrollSpecId,
 ) -> InstructionTable<WIRE, HOST> {
-    let mut table = instruction_table_gas_changes_spec::<WIRE, HOST>(spec.into());
+    let mut table = instruction_table::<WIRE, HOST>();
 
     // Apply Scroll's protocol-defined instruction overrides.
-    table[opcode::BLOCKHASH as usize] = Instruction::new(blockhash::<WIRE, HOST>, 20);
-    table[opcode::BASEFEE as usize] = Instruction::new(basefee::<WIRE, HOST>, 2);
-    table[opcode::TSTORE as usize] = Instruction::new(tstore::<WIRE, HOST>, 100);
-    table[opcode::TLOAD as usize] = Instruction::new(tload::<WIRE, HOST>, 100);
-    table[opcode::SELFDESTRUCT as usize] = Instruction::new(selfdestruct::<WIRE, HOST>, 0);
-    table[opcode::MCOPY as usize] = Instruction::new(mcopy::<WIRE, HOST>, 3);
-    table[opcode::DIFFICULTY as usize] = Instruction::new(difficulty::<WIRE, HOST>, 2);
-    table[opcode::CLZ as usize] = Instruction::new(clz::<WIRE, HOST>, 5);
+    table[opcode::BLOCKHASH as usize] = Instruction::new(blockhash::<WIRE, HOST>);
+    table[opcode::BASEFEE as usize] = Instruction::new(basefee::<WIRE, HOST>);
+    table[opcode::TSTORE as usize] = Instruction::new(tstore::<WIRE, HOST>);
+    table[opcode::TLOAD as usize] = Instruction::new(tload::<WIRE, HOST>);
+    table[opcode::SELFDESTRUCT as usize] = Instruction::new(selfdestruct::<WIRE, HOST>);
+    table[opcode::MCOPY as usize] = Instruction::new(mcopy::<WIRE, HOST>);
+    table[opcode::DIFFICULTY as usize] = Instruction::new(difficulty::<WIRE, HOST>);
+    table[opcode::CLZ as usize] = Instruction::new(clz::<WIRE, HOST>);
 
+    table
+}
+
+/// Returns static opcode gas costs, which revm now stores separately from the instruction table.
+pub fn make_scroll_gas_table(spec: ScrollSpecId) -> GasTable {
+    let mut table = gas_table_spec(spec.into());
+    // SELFDESTRUCT remains disabled without charging its Ethereum static gas.
+    table[opcode::SELFDESTRUCT as usize] = 0;
     table
 }
 
@@ -103,7 +126,9 @@ pub fn make_scroll_instruction_table<WIRE: InterpreterTypes, HOST: ScrollContext
 /// number older than `BLOCK_HASH_HISTORY` we return 0.
 /// The interpreter charges the base 20 gas. From TsukiV2, valid lookups additionally charge
 /// SLOAD gas and warm the history slot as specified by EIP-7709.
-fn blockhash<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext<'_, H, WIRE>) {
+fn blockhash<WIRE: InterpreterTypes, H: ScrollContextTr>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
     let host = context.host;
     let interpreter = context.interpreter;
 
@@ -115,7 +140,7 @@ fn blockhash<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionCon
     // compute the diff between the current block number and the requested block number
     let Some(diff) = block_number.checked_sub(requested_number) else {
         *number = U256::ZERO;
-        return;
+        return Ok(());
     };
 
     let diff = as_u64_saturated!(diff);
@@ -149,31 +174,28 @@ fn blockhash<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionCon
                         value.data
                     }
                     Err(LoadError::ColdLoadSkipped) => {
-                        interpreter.halt_oog();
-                        return;
+                        return Err(InstructionResult::OutOfGas);
                     }
                     Err(LoadError::DBError) => {
-                        interpreter.halt_fatal();
-                        return;
+                        return Err(InstructionResult::FatalExternalError);
                     }
                 }
             } else {
                 // Preserve the pre-TsukiV2 account/code accesses and fixed 20 gas charge.
                 // sload assumes that the account is present in the journal
                 if host.load_account_delegated(HISTORY_STORAGE_ADDRESS).is_none() {
-                    interpreter.halt(InstructionResult::FatalExternalError);
-                    return;
+                    return Err(InstructionResult::FatalExternalError);
                 };
 
                 let Some(value) = host.sload(HISTORY_STORAGE_ADDRESS, index) else {
-                    interpreter.halt(InstructionResult::FatalExternalError);
-                    return;
+                    return Err(InstructionResult::FatalExternalError);
                 };
 
                 value.data
             }
         }
     };
+    Ok(())
 }
 
 /// Loads EIP-7709 history storage without changing the account's warmth.
@@ -218,8 +240,10 @@ fn eip7709_history_sload<H: ScrollContextTr>(
 /// Implements the SELFDESTRUCT instruction.
 ///
 /// Halt execution and register account for later deletion.
-fn selfdestruct<WIRE: InterpreterTypes, H: Host>(context: InstructionContext<'_, H, WIRE>) {
-    context.interpreter.halt(InstructionResult::NotActivated);
+fn selfdestruct<WIRE: InterpreterTypes, H: Host>(
+    _context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
+    Err(InstructionResult::NotActivated)
 }
 
 // CURIE OPCODE IMPLEMENTATIONS
@@ -227,15 +251,17 @@ fn selfdestruct<WIRE: InterpreterTypes, H: Host>(context: InstructionContext<'_,
 
 /// EIP-3198: BASEFEE opcode
 /// Gas is accounted in the interpreter <https://github.com/bluealloy/revm/blob/fd52a1fb531f4627ea7e69780aab56536533269d/crates/interpreter/src/interpreter.rs#L278>
-fn basefee<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext<'_, H, WIRE>) {
+fn basefee<WIRE: InterpreterTypes, H: ScrollContextTr>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
     let host = context.host;
     let interpreter = context.interpreter;
     if !host.cfg().spec().is_enabled_in(ScrollSpecId::CURIE) {
-        interpreter.halt(InstructionResult::NotActivated);
-        return;
+        return Err(InstructionResult::NotActivated);
     }
 
     push!(interpreter, U256::from(host.basefee()));
+    Ok(())
 }
 
 /// Store transient storage tied to the account.
@@ -245,12 +271,13 @@ fn basefee<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionConte
 ///
 /// EIP-1153: Transient storage opcodes
 /// Gas is accounted in the interpreter <https://github.com/bluealloy/revm/blob/fd52a1fb531f4627ea7e69780aab56536533269d/crates/interpreter/src/interpreter.rs#L278>
-fn tstore<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext<'_, H, WIRE>) {
+fn tstore<WIRE: InterpreterTypes, H: ScrollContextTr>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
     let host = context.host;
     let interpreter = context.interpreter;
     if !host.cfg().spec().is_enabled_in(ScrollSpecId::CURIE) {
-        interpreter.halt(InstructionResult::NotActivated);
-        return;
+        return Err(InstructionResult::NotActivated);
     }
 
     require_non_staticcall!(interpreter);
@@ -258,34 +285,38 @@ fn tstore<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContex
     popn!([index, value], interpreter);
 
     host.tstore(interpreter.input.target_address(), index, value);
+    Ok(())
 }
 
 /// Read transient storage tied to the account.
 ///
 /// EIP-1153: Transient storage opcodes
 /// Gas is accounted in the interpreter <https://github.com/bluealloy/revm/blob/fd52a1fb531f4627ea7e69780aab56536533269d/crates/interpreter/src/interpreter.rs#L278>
-fn tload<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext<'_, H, WIRE>) {
+fn tload<WIRE: InterpreterTypes, H: ScrollContextTr>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
     let host = context.host;
     let interpreter = context.interpreter;
     if !host.cfg().spec().is_enabled_in(ScrollSpecId::CURIE) {
-        interpreter.halt(InstructionResult::NotActivated);
-        return;
+        return Err(InstructionResult::NotActivated);
     }
 
     popn_top!([], index, interpreter);
 
     *index = host.tload(interpreter.input.target_address(), *index);
+    Ok(())
 }
 
 /// Implements the MCOPY instruction.
 ///
 /// EIP-5656: Memory copying instruction that copies memory from one location to another.
-fn mcopy<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext<'_, H, WIRE>) {
+fn mcopy<WIRE: InterpreterTypes, H: ScrollContextTr>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
     let host = context.host;
     let interpreter = context.interpreter;
     if !host.cfg().spec().is_enabled_in(ScrollSpecId::CURIE) {
-        interpreter.halt(InstructionResult::NotActivated);
-        return;
+        return Err(InstructionResult::NotActivated);
     }
 
     popn!([dst, src, len], interpreter);
@@ -295,15 +326,16 @@ fn mcopy<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext
     // deduce gas
     gas!(interpreter, host.gas_params().mcopy_cost(len));
     if len == 0 {
-        return;
+        return Ok(());
     }
 
     let dst = as_usize_or_fail!(interpreter, dst);
     let src = as_usize_or_fail!(interpreter, src);
     // resize memory
-    resize_memory!(interpreter, host.gas_params(), max(dst, src), len);
+    interpreter.resize_memory(host.gas_params(), max(dst, src), len)?;
     // copy memory in place
     interpreter.memory.copy(dst, src, len);
+    Ok(())
 }
 
 /// Implements the DIFFICULTY instruction.
@@ -312,25 +344,28 @@ fn mcopy<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext
 /// Gas is accounted in the interpreter <https://github.com/bluealloy/revm/blob/fd52a1fb531f4627ea7e69780aab56536533269d/crates/interpreter/src/interpreter.rs#L278>
 pub fn difficulty<WIRE: InterpreterTypes, H: Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     push!(context.interpreter, DIFFICULTY);
+    Ok(())
 }
 
 /// Implements the CLZ instruction
 ///
 /// EIP-7939 count leading zeros.
-fn clz<WIRE: InterpreterTypes, H: ScrollContextTr>(context: InstructionContext<'_, H, WIRE>) {
+fn clz<WIRE: InterpreterTypes, H: ScrollContextTr>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
     let host = context.host;
     let interpreter = context.interpreter;
     if !host.cfg().spec().is_enabled_in(ScrollSpecId::GALILEO) {
-        interpreter.halt(InstructionResult::NotActivated);
-        return;
+        return Err(InstructionResult::NotActivated);
     }
 
     popn_top!([], op1, interpreter);
 
     let leading_zeros = op1.leading_zeros();
     *op1 = U256::from(leading_zeros);
+    Ok(())
 }
 
 // HELPER FUNCTIONS
@@ -348,7 +383,7 @@ fn compute_block_hash(chain_id: u64, block_number: u64) -> U256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{clz, compute_block_hash, make_scroll_instruction_table};
+    use super::{clz, compute_block_hash, make_scroll_gas_table, make_scroll_instruction_table};
     use crate::{
         builder::{DefaultScrollContext, ScrollContext},
         instructions::HISTORY_STORAGE_ADDRESS,
@@ -360,22 +395,12 @@ mod tests {
     use revm::{
         bytecode::{opcode::*, Bytecode},
         database::{EmptyDB, InMemoryDB},
-        interpreter::{
-            instructions::instruction_table_gas_changes_spec, interpreter::EthInterpreter, push,
-            InstructionContext, InstructionTable, Interpreter,
-        },
+        interpreter::{instructions::gas_table_spec, InstructionContext, Interpreter},
         primitives::{hardfork::SpecId, Bytes, U256},
         DatabaseRef,
     };
     use rstest::rstest;
     use std::vec::Vec;
-
-    type TestContext = ScrollContext<InMemoryDB>;
-    type TestInstructionTable = InstructionTable<EthInterpreter, TestContext>;
-
-    fn test_instruction_table(spec: ScrollSpecId) -> TestInstructionTable {
-        make_scroll_instruction_table::<EthInterpreter, TestContext>(spec)
-    }
 
     #[test]
     fn test_blockhash_before_feynman() {
@@ -392,7 +417,7 @@ mod tests {
         let bytecode = Bytecode::new_legacy(Bytes::from(&[BLOCKHASH, STOP]));
         let mut interpreter = Interpreter::default().with_bytecode(bytecode);
         let _ = interpreter.stack.push(U256::from(target_block));
-        interpreter.run_plain(&instructions, &mut context);
+        interpreter.run_plain(&instructions, &make_scroll_gas_table(spec), &mut context);
 
         let expected = compute_block_hash(chain_id, target_block);
         let actual = interpreter.stack.pop().expect("stack is not empty");
@@ -426,7 +451,7 @@ mod tests {
         let bytecode = Bytecode::new_legacy(Bytes::from(&[BLOCKHASH, STOP]));
         let mut interpreter = Interpreter::default().with_bytecode(bytecode);
         let _ = interpreter.stack.push(U256::from(target_block));
-        interpreter.run_plain(&instructions, &mut context);
+        interpreter.run_plain(&instructions, &make_scroll_gas_table(spec), &mut context);
 
         let expected: U256 = expected_block_hash.into();
         let actual = interpreter.stack.pop().expect("stack is not empty");
@@ -457,7 +482,7 @@ mod tests {
         let _ = interpreter.stack.push(U256::from(1));
         let _ = interpreter.stack.push(U256::from(0));
         let _ = interpreter.stack.push(U256::from(0));
-        interpreter.run_plain(&instructions, &mut context);
+        interpreter.run_plain(&instructions, &make_scroll_gas_table(spec), &mut context);
 
         let actual_gas_used = interpreter.gas.used();
         assert_eq!(actual_gas_used, expected_gas_used);
@@ -474,14 +499,13 @@ mod tests {
     #[case(TSUKI)]
     #[case(TSUKI_V2)]
     fn test_scroll_static_gas_overrides_are_documented(#[case] spec: ScrollSpecId) {
-        let scroll_table = test_instruction_table(spec);
-        let eth_table =
-            instruction_table_gas_changes_spec::<EthInterpreter, TestContext>(SpecId::from(spec));
+        let scroll_table = make_scroll_gas_table(spec);
+        let eth_table = gas_table_spec(SpecId::from(spec));
 
         let mut diffs = Vec::new();
         for opcode in 0u8..=u8::MAX {
-            let expected = eth_table[opcode as usize].static_gas();
-            let actual = scroll_table[opcode as usize].static_gas();
+            let expected = eth_table[opcode as usize];
+            let actual = scroll_table[opcode as usize];
             if actual != expected {
                 diffs.push((opcode, expected, actual));
             }
@@ -498,10 +522,38 @@ mod tests {
     #[case(TSUKI)]
     #[case(TSUKI_V2)]
     fn test_call_family_uses_berlin_warm_static_gas(#[case] spec: ScrollSpecId) {
-        let table = test_instruction_table(spec);
+        let table = make_scroll_gas_table(spec);
 
         for opcode in [CALL, CALLCODE, DELEGATECALL, STATICCALL] {
-            assert_eq!(table[opcode as usize].static_gas(), 100, "opcode 0x{opcode:02x}");
+            assert_eq!(table[opcode as usize], 100, "opcode 0x{opcode:02x}");
+        }
+    }
+
+    #[test]
+    fn test_clz_activation_and_actual_gas_across_specs() {
+        for spec in (0..=u8::MAX).filter_map(ScrollSpecId::try_from_u8) {
+            let mut context = ScrollContext::scroll();
+            context.modify_cfg(|cfg| cfg.set_scroll_spec(spec));
+            let table = make_scroll_instruction_table(spec);
+            let gas_table = make_scroll_gas_table(spec);
+            assert_eq!(gas_table[CLZ as usize], 5, "{spec:?}");
+            let mut interpreter = Interpreter::default()
+                .with_bytecode(Bytecode::new_legacy(Bytes::from_static(&[CLZ, STOP])));
+            assert!(interpreter.stack.push(U256::ONE));
+            let result = interpreter.run_plain(&table, &gas_table, &mut context);
+            assert_eq!(interpreter.gas.total_gas_spent(), 5, "{spec:?}");
+            assert_eq!(
+                result.instruction_result().unwrap(),
+                if spec >= GALILEO {
+                    revm::interpreter::InstructionResult::Stop
+                } else {
+                    revm::interpreter::InstructionResult::NotActivated
+                },
+                "{spec:?}"
+            );
+            if spec >= GALILEO {
+                assert_eq!(interpreter.stack.pop().unwrap(), U256::from(255));
+            }
         }
     }
 
@@ -553,10 +605,10 @@ mod tests {
         }
 
         for test in test_cases {
-            push!(interpreter, test.value);
+            assert!(interpreter.stack.push(test.value));
             let context =
                 InstructionContext { host: &mut scroll_context, interpreter: &mut interpreter };
-            clz(context);
+            clz(context).unwrap();
             let res = interpreter.stack.pop().unwrap();
             assert_eq!(
                 res, test.expected,

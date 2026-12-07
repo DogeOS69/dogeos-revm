@@ -18,7 +18,7 @@ use revm::{
         ContextTr, JournalTr,
     },
     database::InMemoryDB,
-    handler::{EthFrame, EvmTr, Handler},
+    handler::{EthFrame, EvmTr},
     state::AccountInfo,
     ExecuteEvm,
 };
@@ -99,7 +99,7 @@ fn boundary_balance_passes_at_tsuki_and_is_rejected_at_tsuki_v2(
     let tx = ctx.tx.clone();
     let result = ctx.build_scroll().transact(tx)?;
     assert!(
-        matches!(result.result, ExecutionResult::Success { gas, .. } if gas.used() == GAS_LIMIT)
+        matches!(result.result, ExecutionResult::Success { gas, .. } if gas.tx_gas_used() == GAS_LIMIT)
     );
     let caller = &result.state[&CALLER].info;
     assert_eq!(caller.balance, balance - gas_cost(BASE_FEE) - L1_DATA_COST - value);
@@ -139,7 +139,7 @@ fn value_shortfall_fails_in_execution_at_tsuki_and_is_rejected_at_tsuki_v2(
     let tx = ctx.tx.clone();
     let result = ctx.build_scroll().transact(tx)?;
     assert!(!result.result.is_success());
-    assert_eq!(result.result.gas_used(), GAS_LIMIT);
+    assert_eq!(result.result.tx_gas_used(), GAS_LIMIT);
     let caller = &result.state[&CALLER].info;
     assert_eq!(caller.balance, remaining);
     assert_eq!(caller.nonce, 1);
@@ -187,7 +187,7 @@ fn l1_fee_shortfall(
     // journal when the L1 fee check fails.
     let mut evm = tx(spec, kind, gas_limit, balance, BASE_FEE.into(), U256::ZERO).build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
-    assert_eq!(handler.pre_execution(&mut evm), Err(expected.clone()));
+    assert_eq!(crate::test_utils::validate_and_prepare(&handler, &mut evm), Err(expected.clone()));
     let caller = evm.ctx_mut().journal_mut().load_account(CALLER)?;
     if legacy {
         assert_eq!(caller.info.balance, balance - gas);
@@ -258,7 +258,7 @@ fn bad_nonce_and_missing_rlp(#[case] spec: ScrollSpecId) {
     } else {
         EVMError::Transaction(InvalidTransaction::NonceTooHigh { tx: 1, state: 0 })
     };
-    assert_eq!(handler.pre_execution(&mut evm), Err(expected));
+    assert_eq!(crate::test_utils::validate_and_prepare(&handler, &mut evm), Err(expected));
 }
 
 /// EIP-3607 rejects a sender with deployed code in the mainnet check. Before TsukiV2 that check
@@ -285,7 +285,10 @@ fn sender_with_code(#[case] spec: ScrollSpecId) {
         } else {
             InvalidTransaction::RejectCallerWithCode
         };
-        assert_eq!(handler.pre_execution(&mut evm), Err(EVMError::Transaction(expected)));
+        assert_eq!(
+            crate::test_utils::validate_and_prepare(&handler, &mut evm),
+            Err(EVMError::Transaction(expected))
+        );
     }
 }
 

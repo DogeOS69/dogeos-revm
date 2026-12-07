@@ -12,6 +12,7 @@ use revm::{
     handler::{EthFrame, Handler},
 };
 use revm_primitives::eip7825;
+use rstest::rstest;
 
 fn context_with_spec_and_gas_limit(
     spec: ScrollSpecId,
@@ -23,10 +24,12 @@ fn context_with_spec_and_gas_limit(
         .modify_block_chained(|block| block.gas_limit = gas_limit)
 }
 
-#[test]
-fn tsuki_tx_above_eip7825_cap_is_rejected() {
+#[rstest]
+#[case(ScrollSpecId::TSUKI)]
+#[case(ScrollSpecId::TSUKI_V2)]
+fn tsuki_tx_above_eip7825_cap_is_rejected(#[case] spec: ScrollSpecId) {
     let gas_limit = eip7825::TX_GAS_LIMIT_CAP + 1;
-    let ctx = context_with_spec_and_gas_limit(ScrollSpecId::TSUKI, gas_limit);
+    let ctx = context_with_spec_and_gas_limit(spec, gas_limit);
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
@@ -46,7 +49,8 @@ fn tsuki_tx_at_eip7825_cap_is_accepted() -> Result<(), Box<dyn core::error::Erro
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
-    handler.validate(&mut evm)?;
+    handler.validate_env(&mut evm)?;
+    handler.validate_initial_tx_gas(&mut evm)?;
 
     Ok(())
 }
@@ -58,7 +62,8 @@ fn pre_tsuki_tx_above_eip7825_cap_is_accepted() -> Result<(), Box<dyn core::erro
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
-    handler.validate(&mut evm)?;
+    handler.validate_env(&mut evm)?;
+    handler.validate_initial_tx_gas(&mut evm)?;
 
     Ok(())
 }
@@ -72,7 +77,8 @@ fn tsuki_l1_message_above_eip7825_cap_is_accepted() -> Result<(), Box<dyn core::
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
     assert_eq!(evm.0.ctx.cfg.tx_gas_limit_cap, Some(eip7825::TX_GAS_LIMIT_CAP));
-    handler.validate(&mut evm)?;
+    handler.validate_env(&mut evm)?;
+    handler.validate_initial_tx_gas(&mut evm)?;
 
     Ok(())
 }

@@ -32,7 +32,7 @@ fn test_l1_message_validate_lacking_funds() -> Result<(), Box<dyn core::error::E
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
     // pre execution includes fees deduction, which should be skipped for l1 messages.
-    handler.pre_execution(&mut evm)?;
+    crate::test_utils::validate_and_prepare(&handler, &mut evm)?;
 
     Ok(())
 }
@@ -58,7 +58,7 @@ fn test_l1_message_should_not_deduct_caller() -> Result<(), Box<dyn core::error:
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
     handler.load_accounts(&mut evm)?;
-    handler.validate_against_state_and_deduct_caller(&mut evm)?;
+    handler.validate_against_state_and_deduct_caller(&mut evm, &mut Default::default())?;
 
     // nonce should be increase and caller should have same balance as the start (0).
     let ctx = evm.ctx_mut();
@@ -82,7 +82,7 @@ fn test_l1_message_last_frame_result() -> Result<(), Box<dyn core::error::Error>
         InterpreterResult { result: InstructionResult::Return, output: Default::default(), gas },
         0..0,
     ));
-    handler.last_frame_result(&mut evm, &mut result)?;
+    handler.last_frame_result(&mut evm, &mut result, &mut Default::default())?;
 
     // refund should be 0 for l1 messages.
     gas.set_refund(0);
@@ -104,7 +104,7 @@ fn test_l1_message_should_not_refund() -> Result<(), Box<dyn core::error::Error>
         InterpreterResult { result: InstructionResult::Return, output: Default::default(), gas },
         0..0,
     ));
-    handler.refund(&mut evm, &mut result, 0);
+    handler.refund(&mut evm, &mut result, 0)?;
 
     // gas should not have been updated
     assert_eq!(result.gas(), &gas);
@@ -126,7 +126,7 @@ fn test_l1_message_should_not_reimburse_caller() -> Result<(), Box<dyn core::err
     let ResultAndState { result, state } = evm.transact(tx)?;
 
     assert!(result.is_success());
-    assert_eq!(result.gas_used(), MIN_TRANSACTION_COST.to::<u64>());
+    assert_eq!(result.tx_gas_used(), MIN_TRANSACTION_COST.to::<u64>());
     assert_eq!(state[&CALLER].info.balance, U256::ZERO);
 
     Ok(())
@@ -138,7 +138,7 @@ fn test_l1_message_should_not_reward_beneficiary() -> Result<(), Box<dyn core::e
 
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
-    let gas = Gas::new_spent(21000);
+    let gas = Gas::new_spent_with_reservoir(21000, 0);
     let mut result = FrameResult::Call(CallOutcome::new(
         InterpreterResult { result: InstructionResult::Return, output: Default::default(), gas },
         0..0,
@@ -170,7 +170,7 @@ fn test_l1_message_should_revert_with_out_of_funds() -> Result<(), Box<dyn core:
         panic!("L1 message should halt when its value exceeds the caller balance");
     };
     assert_eq!(reason, HaltReason::OutOfFunds);
-    assert_eq!(gas.used(), MIN_TRANSACTION_COST.to::<u64>());
+    assert_eq!(gas.tx_gas_used(), MIN_TRANSACTION_COST.to::<u64>());
 
     Ok(())
 }
@@ -206,7 +206,7 @@ fn test_l1_message_should_pass_pre_execution() -> Result<(), Box<dyn core::error
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
-    handler.pre_execution(&mut evm)?;
+    crate::test_utils::validate_and_prepare(&handler, &mut evm)?;
 
     Ok(())
 }
@@ -225,7 +225,7 @@ fn test_l1_message_eip_3607() -> Result<(), Box<dyn core::error::Error>> {
     let mut evm = ctx.build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
-    let err = handler.pre_execution(&mut evm).unwrap_err();
+    let err = crate::test_utils::validate_and_prepare(&handler, &mut evm).unwrap_err();
     assert_eq!(err, EVMError::Transaction(InvalidTransaction::RejectCallerWithCode));
 
     Ok(())
@@ -256,24 +256,31 @@ fn test_l1_message_should_not_have_floor_gas_as_gas_used() -> Result<(), Box<dyn
     // Intrinsic gas excludes EIP-7623's floor gas for an L1 message.
     let mut gas_params = GasParams::new_spec(SpecId::SHANGHAI);
     gas_params.override_gas([
-        (GasId::tx_eip7702_per_empty_account_cost(), eip7702::PER_EMPTY_ACCOUNT_COST),
+        (GasId::tx_eip7702_regular_gas(), eip7702::PER_EMPTY_ACCOUNT_COST),
         (GasId::tx_floor_cost_per_token(), TOTAL_COST_FLOOR_PER_TOKEN),
         (GasId::tx_floor_cost_base_gas(), 21000),
     ]);
     let expected_init_gas = gas_params
-        .initial_tx_gas(tx.input(), tx.kind().is_create(), 0, 0, tx.authorization_list_len() as u64)
-        .initial_gas;
+        .initial_tx_gas(
+            tx.input(),
+            tx.kind().is_create(),
+            0,
+            0,
+            tx.authorization_list_len() as u64,
+            None,
+        )
+        .initial_total_gas();
 
     // The public accessor feeds receipt and cumulative gas accounting downstream: it must
     // report the intrinsic/spent result, not the EIP-7623 floor.
     assert_eq!(expected_init_gas, 21_428);
-    assert_eq!(res.result.gas_used(), expected_init_gas);
+    assert_eq!(res.result.tx_gas_used(), expected_init_gas);
 
     let Halt { reason, gas, .. } = res.result else {
         panic!("L1 message should halt when its value exceeds the caller balance");
     };
     assert_eq!(reason, HaltReason::OutOfFunds);
-    assert_eq!(gas.used(), expected_init_gas);
+    assert_eq!(gas.tx_gas_used(), expected_init_gas);
     // The returned gas object must carry a zeroed floor for L1 messages.
     assert_eq!(gas.floor_gas(), 0);
 

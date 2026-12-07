@@ -14,9 +14,9 @@ pub trait ScrollGasParams {
             // SCROLL DIVERGENCE: all current Scroll specs use the Ethereum Shanghai baseline,
             // but Euclid activates EIP-7702's authorization-list intrinsic gas.
             params.override_gas([
-                (GasId::tx_eip7702_per_empty_account_cost(), eip7702::PER_EMPTY_ACCOUNT_COST),
+                (GasId::tx_eip7702_regular_gas(), eip7702::PER_EMPTY_ACCOUNT_COST),
                 (
-                    GasId::tx_eip7702_auth_refund(),
+                    GasId::tx_eip7702_regular_refund(),
                     eip7702::PER_EMPTY_ACCOUNT_COST - eip7702::PER_AUTH_BASE_COST,
                 ),
             ]);
@@ -27,8 +27,7 @@ pub trait ScrollGasParams {
             params.override_gas([
                 (GasId::tx_floor_cost_per_token(), gas::TOTAL_COST_FLOOR_PER_TOKEN),
                 (GasId::tx_floor_cost_base_gas(), 21_000),
-                // Re-evaluate this override when revm exposes the zero-byte multiplier.
-                // (GasId::tx_floor_token_zero_byte_multiplier(), 1),
+                (GasId::tx_floor_token_zero_byte_multiplier(), 1),
             ]);
         }
 
@@ -46,7 +45,7 @@ mod tests {
     fn test_eip7702_auth_refund_per_spec() {
         // Pre-Euclid specs do not activate EIP-7702: no authorization refund.
         let params = GasParams::new_scroll_spec(ScrollSpecId::DARWIN);
-        assert_eq!(params.tx_eip7702_auth_refund(), 0);
+        assert_eq!(params.tx_eip7702_auth_refund_regular(), 0);
 
         // Euclid and later refund the existing-authority delta while keeping the
         // per-empty-account intrinsic authorization cost.
@@ -59,10 +58,10 @@ mod tests {
         ] {
             let params = GasParams::new_scroll_spec(spec);
             assert_eq!(
-                params.tx_eip7702_auth_refund(),
+                params.tx_eip7702_auth_refund_regular(),
                 eip7702::PER_EMPTY_ACCOUNT_COST - eip7702::PER_AUTH_BASE_COST
             );
-            assert_eq!(params.tx_eip7702_auth_refund(), 12_500);
+            assert_eq!(params.tx_eip7702_auth_refund_regular(), 12_500);
             assert_eq!(params.tx_eip7702_per_empty_account_cost(), 25_000);
         }
     }

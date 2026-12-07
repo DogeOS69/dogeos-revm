@@ -14,12 +14,13 @@ use revm::{
         journaled_state::account::JournaledAccountTr, transaction::TransactionType,
     },
     handler::{
-        post_execution, validation, EthFrame, EvmTr, EvmTrError, FrameResult, FrameTr, Handler,
-        MainnetHandler,
+        post_execution, pre_execution, validation, EthFrame, EvmTr, EvmTrError, FrameResult,
+        FrameTr, Handler, MainnetHandler,
     },
     inspector::{Inspector, InspectorEvmTr, InspectorHandler},
     interpreter::{
-        interpreter::EthInterpreter, interpreter_action::FrameInit, Gas, InitialAndFloorGas,
+        interpreter::EthInterpreter, interpreter_action::FrameInit, Gas, GasTracker,
+        InitialAndFloorGas,
     },
     primitives::{hardfork::SpecId, U256},
 };
@@ -52,11 +53,11 @@ impl<EVM, ERROR, FRAME> Default for ScrollHandler<EVM, ERROR, FRAME> {
 /// - `validate_initial_tx_gas` - Computes intrinsic and floor gas from the configured Scroll gas
 ///   parameters instead of deriving them from the mapped Ethereum spec, with Feynman's EIP-7623
 ///   activation boundary.
-/// - `pre_execution` - Adds a hook to refresh `L1BlockInfo` from the L1 gas price oracle, read
-///   through the journal, for every fee-charged (non-L1-message, non-system) transaction such that
-///   it can be used to calculate the L1 cost of a transaction.
-/// - `validate_against_state_and_deduct_caller` - Overrides the logic to deduct the max transaction
-///   fee, including the L1 fee, from the caller's balance.
+/// - `validate_against_state_and_deduct_caller` - Refreshes `L1BlockInfo` through the journal for
+///   every fee-charged transaction, then validates and deducts the transaction fee including L1
+///   cost from the caller's balance.
+/// - `tx_gas` - Keeps the full execution gas budget for L1 messages above the transaction gas cap,
+///   without activating Amsterdam's state gas reservoir.
 /// - `last_frame_result` - Overrides the logic for gas refund in the case the transaction is a L1
 ///   message.
 /// - `eip7623_check_gas_floor` - Skips the EIP-7623 floor gas charge in the case the transaction is
@@ -80,8 +81,7 @@ where
 
     #[inline]
     fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
-        // Mirrors revm v103 `crates/handler/src/validation.rs::validate_env`
-        // Note: Should be updated when upgrading revm
+        // Preserve revm 36 admission rules while adapting to revm 43's execution interfaces.
 
         let context = evm.ctx_ref();
 
@@ -253,6 +253,7 @@ where
             accounts as u64,
             storages as u64,
             tx.authorization_list_len() as u64,
+            None,
         );
 
         // Mirrors revm v103 `crates/handler/src/validation.rs::validate_initial_tx_gas`,
@@ -264,10 +265,10 @@ where
         }
 
         // Additional check to see if limit is big enough to cover initial gas.
-        if gas.initial_gas > tx.gas_limit() {
+        if gas.initial_total_gas() > tx.gas_limit() {
             return Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
                 gas_limit: tx.gas_limit(),
-                initial_gas: gas.initial_gas,
+                initial_gas: gas.initial_total_gas(),
             }
             .into());
         }
@@ -286,7 +287,19 @@ where
     }
 
     #[inline]
-    fn pre_execution(&self, evm: &mut Self::Evm) -> Result<u64, Self::Error> {
+    fn tx_gas(&self, evm: &mut Self::Evm, gas: &InitialAndFloorGas) -> GasTracker {
+        let limit = evm.ctx_ref().tx().gas_limit();
+        // The EIP-7825 cap is an admission rule for ordinary transactions. L1 messages are
+        // exempt and must receive their entire execution budget, without a state gas reservoir.
+        GasTracker::new(limit, limit - gas.initial_total_gas(), 0)
+    }
+
+    #[inline]
+    fn validate_against_state_and_deduct_caller(
+        &self,
+        evm: &mut Self::Evm,
+        _init_and_floor_gas: &mut InitialAndFloorGas,
+    ) -> Result<(), Self::Error> {
         // Refresh the L1BlockInfo from the L1 gas price oracle for every fee-charged transaction
         // (neither an L1 message nor a system transaction): oracle values may change between
         // transactions in a block.
@@ -296,17 +309,6 @@ where
             evm.ctx().chain_mut().l1_block_info = l1_block_info;
         }
 
-        self.validate_against_state_and_deduct_caller(evm)?;
-        self.load_accounts(evm)?;
-        let gas = self.apply_eip7702_auth_list(evm)?;
-        Ok(gas)
-    }
-
-    #[inline]
-    fn validate_against_state_and_deduct_caller(
-        &self,
-        evm: &mut Self::Evm,
-    ) -> Result<(), Self::Error> {
         // load caller's account.
         let ctx_ref = evm.ctx_ref();
         let caller = ctx_ref.tx().caller();
@@ -319,7 +321,7 @@ where
             // Before TsukiV2, the mainnet check and deduction run first and the L1 fee is then
             // checked against the remaining balance.
             if !is_l1_msg {
-                self.mainnet.validate_against_state_and_deduct_caller(evm)?;
+                validate_and_deduct_caller::<_, ERROR>(evm.ctx())?;
             }
 
             let ctx = evm.ctx();
@@ -366,7 +368,7 @@ where
 
             // execute normal checks and transaction processing logic for non-l1-msgs
             if !is_l1_msg {
-                self.mainnet.validate_against_state_and_deduct_caller(evm)?;
+                validate_and_deduct_caller::<_, ERROR>(evm.ctx())?;
             }
 
             let ctx = evm.ctx();
@@ -431,6 +433,7 @@ where
         &mut self,
         evm: &mut Self::Evm,
         frame_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
+        parent_gas: &mut GasTracker,
     ) -> Result<(), Self::Error> {
         let instruction_result = frame_result.interpreter_result().result;
         let gas = frame_result.gas_mut();
@@ -438,7 +441,7 @@ where
         let refunded = gas.refunded();
 
         // Spend the gas limit. Gas is reimbursed when the tx returns successfully.
-        *gas = Gas::new_spent(evm.ctx().tx().gas_limit());
+        *gas = Gas::new_spent_with_reservoir(evm.ctx().tx().gas_limit(), 0);
 
         if instruction_result.is_ok_or_revert() {
             gas.erase_cost(remaining);
@@ -449,6 +452,9 @@ where
             gas.record_refund(refunded);
         }
 
+        // Both revm execution paths carry the settled frame gas into post-execution. Keep the
+        // transaction tracker consistent; it must not charge or settle the frame a second time.
+        *parent_gas = *gas.tracker();
         Ok(())
     }
 
@@ -472,13 +478,17 @@ where
         evm: &mut Self::Evm,
         exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
         eip7702_refund: i64,
-    ) {
+    ) -> Result<(), Self::Error> {
         // skip refund for l1 messages
         if evm.ctx().tx().is_l1_msg() {
-            return;
+            return Ok(());
         }
-        let spec = evm.ctx().cfg().spec().into();
-        post_execution::refund(spec, exec_result.gas_mut(), eip7702_refund)
+        post_execution::refund(
+            evm.ctx_ref().cfg().gas_params(),
+            exec_result.gas_mut(),
+            eip7702_refund,
+        );
+        Ok(())
     }
 
     #[inline]
@@ -560,6 +570,32 @@ where
     type IT = EthInterpreter;
 }
 
+/// Validates and deducts ordinary caller fees with revm 36's nonce boundary behavior.
+#[inline]
+fn validate_and_deduct_caller<CTX: ScrollContextTr, ERROR>(ctx: &mut CTX) -> Result<(), ERROR>
+where
+    ERROR: From<InvalidTransaction> + From<<CTX::Db as revm::Database>::Error>,
+{
+    let (block, tx, cfg, journal, _, _) = ctx.all_mut();
+    let mut caller = journal.load_account_with_code_mut(tx.caller())?.data;
+    // Revm 43 newly rejects matching MAX nonces before deduction. Preserve revm 36's historical
+    // behavior: CALL keeps the nonce at MAX, while CREATE returns without creating an account.
+    // Every other nonce and the EIP-3607 code check still use upstream validation.
+    let matching_max_nonce = tx.nonce() == u64::MAX && caller.account().info.nonce == u64::MAX;
+    pre_execution::validate_account_nonce_and_code(
+        &caller.account().info,
+        tx.nonce(),
+        cfg.is_eip3607_disabled(),
+        cfg.is_nonce_check_disabled() || matching_max_nonce,
+    )?;
+    let new_balance = pre_execution::calculate_caller_fee(*caller.balance(), tx, block, cfg)?;
+    caller.set_balance(new_balance);
+    if tx.kind().is_call() {
+        caller.bump_nonce();
+    }
+    Ok(())
+}
+
 /// Calculates the L1 data fee of a fee-charged transaction.
 #[inline]
 fn tx_l1_cost<CTX: ScrollContextTr, ERROR: FromStringError>(
@@ -614,7 +650,6 @@ mod tests {
     use revm::{
         context::result::EVMError,
         handler::EthFrame,
-        inspector::JournalExt,
         interpreter::{CallOutcome, InstructionResult, InterpreterResult},
         state::{AccountInfo, Bytecode},
         Database, ExecuteEvm,
@@ -643,7 +678,7 @@ mod tests {
         let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
         assert_eq!(
-            handler.pre_execution(&mut evm),
+            crate::test_utils::validate_and_prepare(&handler, &mut evm),
             Err(EVMError::Transaction(InvalidTransaction::LackOfFundForMaxFee {
                 fee: Box::new(required_balance),
                 balance: Box::new(initial_balance),
@@ -661,7 +696,7 @@ mod tests {
         let ctx = context().with_funds(MIN_TRANSACTION_COST + L1_DATA_COST);
         let mut evm = ctx.build_scroll();
         let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
-        handler.pre_execution(&mut evm)?;
+        crate::test_utils::validate_and_prepare(&handler, &mut evm)?;
 
         let l1_block_info = evm.ctx().chain.l1_block_info.clone();
         assert_ne!(l1_block_info, L1BlockInfo::default());
@@ -753,7 +788,7 @@ mod tests {
             },
             0..0,
         ));
-        handler.last_frame_result(&mut evm, &mut result)?;
+        handler.last_frame_result(&mut evm, &mut result, &mut Default::default())?;
 
         assert_eq!(result.gas(), &gas);
 
@@ -777,7 +812,7 @@ mod tests {
             },
             0..0,
         ));
-        handler.refund(&mut evm, &mut result, 0);
+        handler.refund(&mut evm, &mut result, 0)?;
 
         gas.set_refund(2);
         assert_eq!(result.gas(), &gas);
@@ -791,7 +826,7 @@ mod tests {
 
         let mut evm = ctx.build_scroll();
         let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
-        let gas = Gas::new_spent(21000);
+        let gas = Gas::new_spent_with_reservoir(21000, 0);
         let mut result = FrameResult::Call(CallOutcome::new(
             InterpreterResult {
                 result: InstructionResult::Return,
@@ -800,7 +835,7 @@ mod tests {
             },
             0..0,
         ));
-        handler.pre_execution(&mut evm)?;
+        crate::test_utils::validate_and_prepare(&handler, &mut evm)?;
         handler.reward_beneficiary(&mut evm, &mut result)?;
 
         let ctx = evm.ctx_mut();
@@ -829,7 +864,7 @@ mod tests {
         let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
         assert_eq!(
-            handler.pre_execution(&mut evm),
+            crate::test_utils::validate_and_prepare(&handler, &mut evm),
             Err(EVMError::Transaction(InvalidTransaction::OverflowPaymentInTransaction))
         );
         let caller = evm.ctx_mut().journal_mut().load_account(CALLER)?;
@@ -856,7 +891,7 @@ mod tests {
         let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
 
         // The mainnet check never adds the L1 fee, and the remaining balance covers it.
-        handler.pre_execution(&mut evm)?;
+        crate::test_utils::validate_and_prepare(&handler, &mut evm)?;
         let caller = evm.ctx_mut().journal_mut().load_account(CALLER)?;
         assert_eq!(caller.info.balance, U256::MAX - U256::from(gas_limit) - L1_DATA_COST);
         assert_eq!(caller.info.nonce, u64::from(kind.is_call()));

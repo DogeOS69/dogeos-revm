@@ -101,3 +101,15 @@ impl ScrollContextTestUtils for ScrollContext<InMemoryDB> {
         self.modify_tx_chained(|tx| tx.rlp_bytes = Some(data))
     }
 }
+
+/// Runs state validation and preparation, which revm 43 splits across two phases.
+#[cfg(test)]
+pub(crate) fn validate_and_prepare<H: revm::handler::Handler>(
+    handler: &H,
+    evm: &mut H::Evm,
+) -> Result<(), H::Error> {
+    let initial = handler.validate(evm)?;
+    let mut gas = handler.tx_gas(evm, &initial);
+    handler.pre_execution(evm, &mut gas)?;
+    Ok(())
+}
