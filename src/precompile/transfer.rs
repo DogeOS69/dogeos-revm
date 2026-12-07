@@ -1,9 +1,8 @@
 use super::addresses;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
-use once_cell::race::OnceBox;
-use revm::precompile::{PrecompileError, PrecompileOutput, PrecompileResult};
+use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput, PrecompileResult};
 use revm_primitives::{address, Address, U256};
-use std::{boxed::Box, format};
+use std::format;
 
 /// The native DOGE token address (only allowed caller for the transfer precompile).
 pub const NATIVE_DOGE_TOKEN_ADDRESS: Address =
@@ -14,39 +13,50 @@ pub const GAS_COST: u64 = 9000;
 
 const CALL_DATA_LENGTH: usize = 32 + 32 + 32; // 3 parameters, each 32 bytes
 
-/// Returns the lazily initialized native transfer precompile.
-pub fn precompile() -> &'static DynPrecompile {
-    static INSTANCE: OnceBox<DynPrecompile> = OnceBox::new();
-    INSTANCE.get_or_init(|| Box::new(DynPrecompile::new_stateful(addresses::TRANSFER_ID, run)))
+/// Returns the native transfer precompile, with result caching disabled.
+pub fn precompile() -> DynPrecompile {
+    DynPrecompile::new_stateful(addresses::TRANSFER_ID, run)
 }
 
 fn run(mut input: PrecompileInput<'_>) -> PrecompileResult {
     // 1. can't transfer during static call
     if input.is_static {
-        return Err(PrecompileError::other_static(
-            "transfer precompile cannot be called in a static context",
+        return Ok(PrecompileOutput::halt(
+            PrecompileHalt::other_static(
+                "transfer precompile cannot be called in a static context",
+            ),
+            input.reservoir,
         ));
     }
 
     // 2. only allow DOGE token contract to call this precompile
     if !input.is_direct_call() {
-        return Err(PrecompileError::other(
-            "transfer precompile must be called directly, not via delegatecall or callcode",
+        return Ok(PrecompileOutput::halt(
+            PrecompileHalt::other_static(
+                "transfer precompile must be called directly, not via delegatecall or callcode",
+            ),
+            input.reservoir,
         ));
     }
     if *input.caller() != NATIVE_DOGE_TOKEN_ADDRESS {
-        return Err(PrecompileError::other(
-            "transfer precompile can only be called by the allowed caller",
+        return Ok(PrecompileOutput::halt(
+            PrecompileHalt::other_static(
+                "transfer precompile can only be called by the allowed caller",
+            ),
+            input.reservoir,
         ));
     }
 
     if input.gas < GAS_COST {
-        return Err(PrecompileError::OutOfGas);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, input.reservoir));
     }
 
     if input.data().len() != CALL_DATA_LENGTH {
-        return Err(PrecompileError::other(
-            "transfer precompile expects exactly 96 bytes of calldata",
+        return Ok(PrecompileOutput::halt(
+            PrecompileHalt::other_static(
+                "transfer precompile expects exactly 96 bytes of calldata",
+            ),
+            input.reservoir,
         ));
     }
 
@@ -58,7 +68,7 @@ fn run(mut input: PrecompileInput<'_>) -> PrecompileResult {
     if from != to {
         match input.internals_mut().load_account(to) {
             Ok(account) if account.info.balance.checked_add(value).is_none() => {
-                return Ok(PrecompileOutput::new_reverted(GAS_COST, Default::default()));
+                return Ok(PrecompileOutput::revert(GAS_COST, Default::default(), input.reservoir));
             }
             Ok(_) => {}
             Err(db_error) => {
@@ -71,9 +81,9 @@ fn run(mut input: PrecompileInput<'_>) -> PrecompileResult {
     }
 
     match input.internals_mut().transfer(from, to, value) {
-        Ok(None) => Ok(PrecompileOutput::new(GAS_COST, Default::default())),
+        Ok(None) => Ok(PrecompileOutput::new(GAS_COST, Default::default(), input.reservoir)),
         Ok(Some(_transfer_error)) => {
-            Ok(PrecompileOutput::new_reverted(GAS_COST, Default::default()))
+            Ok(PrecompileOutput::revert(GAS_COST, Default::default(), input.reservoir))
         }
         Err(db_error) => Err(PrecompileError::Fatal(format!(
             "transfer failed due to database error: {:?}",

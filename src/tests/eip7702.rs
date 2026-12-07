@@ -59,11 +59,12 @@ fn test_validate_initial_gas_eip7702() -> Result<(), Box<dyn core::error::Error>
         .build_scroll();
     let handler = ScrollHandler::<_, EVMError<_>, EthFrame<_>>::new();
     let gas_with_authorization_list = handler.validate_initial_tx_gas(&mut evm)?;
+    assert_eq!(gas_with_authorization_list.initial_state_gas, 0);
 
     // initial gas should include eip7702 cost of authorized accounts.
     assert_eq!(
-        gas_empty_authorization_list.initial_gas + eip7702::PER_EMPTY_ACCOUNT_COST,
-        gas_with_authorization_list.initial_gas
+        gas_empty_authorization_list.initial_total_gas() + eip7702::PER_EMPTY_ACCOUNT_COST,
+        gas_with_authorization_list.initial_total_gas()
     );
 
     Ok(())
@@ -155,7 +156,7 @@ fn test_euclid_existing_authority_refund_reduces_final_gas(
         let mut evm = ctx.build_scroll();
         let ResultAndState { result, .. } = evm.transact(tx)?;
         assert!(result.is_success(), "expected success, got {result:?}");
-        Ok(result.gas_used())
+        Ok(result.tx_gas_used())
     };
 
     // An authorization whose authority account already exists refunds

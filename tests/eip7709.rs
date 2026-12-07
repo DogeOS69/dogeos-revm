@@ -11,7 +11,7 @@ use revm::{
 };
 use revm_scroll::{
     builder::{DefaultScrollContext, ScrollBuilder, ScrollCfgExt, ScrollContext},
-    instructions::make_scroll_instruction_table,
+    instructions::{make_scroll_gas_table, make_scroll_instruction_table},
     ScrollSpecId,
 };
 
@@ -45,14 +45,17 @@ fn run<DB: Database>(
     interpreter.gas = Gas::new(gas);
     interpreter.input.target_address = HISTORY;
     assert!(interpreter.stack.push(argument));
-    let result = interpreter.run_plain(&table, ctx).instruction_result().unwrap();
+    let result = interpreter
+        .run_plain(&table, &make_scroll_gas_table(ctx.cfg.spec), ctx)
+        .instruction_result()
+        .unwrap();
     (interpreter, result)
 }
 
 fn read<DB: Database>(ctx: &mut ScrollContext<DB>, opcode: u8, arg: U256, gas: u64) -> U256 {
     let (mut interpreter, result) = run(ctx, opcode, arg, gas);
     assert_eq!(result, InstructionResult::Stop);
-    assert_eq!(interpreter.gas.spent(), gas);
+    assert_eq!(interpreter.gas.total_gas_spent(), gas);
     interpreter.stack.pop().unwrap()
 }
 
@@ -194,7 +197,7 @@ fn committed_history_writes_remain_visible_in_the_next_transaction() {
     assert_eq!(read(&mut ctx, BLOCKHASH, U256::from(NUMBER), 2120), U256::from(99));
     assert_eq!(read(&mut ctx, BLOCKHASH, U256::from(NUMBER), 120), U256::from(99));
     let account = &ctx.journaled_state.inner.state[&HISTORY];
-    assert_eq!(account.info, *account.original_info);
+    assert_eq!(account.info, account.original_info());
     assert!(!account.is_created_locally());
     assert!(!account.is_selfdestructed_locally());
 }
@@ -278,14 +281,14 @@ fn cached_history_read_refreshes_slot_original_value_before_a_reverted_write() {
     let account = &journal.state[&HISTORY];
     assert_eq!(account.transaction_id, previous_transaction_id);
     assert_ne!(account.transaction_id, journal.transaction_id);
-    assert_eq!(account.original_info.balance, U256::ZERO);
+    assert_eq!(account.original_info().balance, U256::ZERO);
     assert_eq!(account.info.balance, U256::from(7));
     assert!(account.is_cold_transaction_id(journal.transaction_id));
 
     // A real account access applies the deferred refresh and still pays the cold account cost.
     assert_eq!(read(&mut ctx, BALANCE, HISTORY.into_word().into(), 2600), U256::from(7));
     let account = &ctx.journaled_state.inner.state[&HISTORY];
-    assert_eq!(account.info, *account.original_info);
+    assert_eq!(account.info, account.original_info());
     assert_eq!(account.transaction_id, ctx.journaled_state.inner.transaction_id);
 
     let child = ctx.journaled_state.checkpoint();
@@ -616,7 +619,7 @@ fn real_staticcall_frames_charge_cold_again_only_after_revert() {
             } else {
                 [20, 20]
             };
-            for (word, gas) in output.chunks_exact(32).zip(costs) {
+            for (word, gas) in output.as_chunks::<32>().0.iter().zip(costs) {
                 // PUSH2 + POP + the second GAS add 7 gas to each measurement.
                 assert_eq!(U256::from_be_slice(word), U256::from(gas + 7));
             }

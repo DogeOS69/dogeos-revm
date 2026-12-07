@@ -5,12 +5,12 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-alloy-evm = { version = "0.30.0", default-features = false }
+alloy-evm = { version = "=0.39.0", default-features = false }
 
 # revm
-revm = { version = "36.0.0", default-features = false }
-revm-primitives = { version = "22.1.0", default-features = false }
-revm-inspector = { version = "17.0.0", default-features = false }
+revm = { version = "=43.0.3", default-features = false }
+revm-primitives = { version = "=43.0.0", default-features = false }
+revm-inspector = { version = "=43.0.3", default-features = false }
 
 # misc
 auto_impl = "1.2.0"

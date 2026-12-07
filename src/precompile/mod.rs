@@ -1,5 +1,6 @@
 use crate::ScrollSpecId;
 use alloy_evm::{
+    env::BlockEnvironment,
     precompiles::{DynPrecompile, PrecompilesMap},
     Database,
 };
@@ -8,8 +9,10 @@ use revm::{
     context::Cfg,
     handler::PrecompileProvider,
     interpreter::{CallInputs, InterpreterResult},
-    precompile::{self, secp256r1, Precompile, PrecompileError, PrecompileId, Precompiles},
-    primitives::Address,
+    precompile::{
+        self, secp256r1, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput, Precompiles,
+    },
+    primitives::{Address, AddressSet},
     Context, Journal,
 };
 use std::{boxed::Box, string::String};
@@ -22,10 +25,18 @@ mod modexp;
 pub mod transfer;
 
 /// Provides Scroll precompiles, modifying any relevant behaviour.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ScrollPrecompileProvider {
     inner: PrecompilesMap,
     spec: ScrollSpecId,
+}
+
+impl Clone for ScrollPrecompileProvider {
+    fn clone(&self) -> Self {
+        // Alloy's dynamic precompiles are no longer Clone. This provider's private map is
+        // determined entirely by its Scroll spec, including the stateless transfer callback.
+        Self::new_with_spec(self.spec)
+    }
 }
 
 impl ScrollPrecompileProvider {
@@ -51,11 +62,13 @@ impl ScrollPrecompileProvider {
     }
 }
 
-/// A helper function that creates a precompile that returns `PrecompileError::Other("Precompile not
-/// implemented".into())` for a given address.
+/// Creates a precompile that halts as unimplemented for a given address.
 const fn precompile_not_implemented(id: PrecompileId, address: Address) -> Precompile {
-    Precompile::new(id, address, |_input: &[u8], _gas_limit: u64| {
-        Err(PrecompileError::Other("NotImplemented: Precompile not implemented".into()))
+    Precompile::new(id, address, |_input: &[u8], _gas_limit: u64, reservoir: u64| {
+        Ok(PrecompileOutput::halt(
+            PrecompileHalt::other_static("NotImplemented: Precompile not implemented"),
+            reservoir,
+        ))
     })
 }
 
@@ -133,7 +146,7 @@ pub(crate) fn tsuki_static() -> &'static Precompiles {
 /// Returns the dynamic precompiles that the Tsuki and TsukiV2 specs add on top of
 /// [`tsuki_static`].
 pub(crate) fn tsuki_extensions() -> [(Address, DynPrecompile); 1] {
-    [(addresses::TRANSFER, transfer::precompile().clone())]
+    [(addresses::TRANSFER, transfer::precompile())]
 }
 
 pub(crate) fn tsuki() -> PrecompilesMap {
@@ -144,8 +157,8 @@ impl<BlockEnv, TxEnv, CfgEnv, DB, Chain>
     PrecompileProvider<Context<BlockEnv, TxEnv, CfgEnv, DB, Journal<DB>, Chain>>
     for ScrollPrecompileProvider
 where
-    BlockEnv: revm::context::Block,
-    TxEnv: revm::context::Transaction,
+    BlockEnv: BlockEnvironment,
+    TxEnv: revm::context::Transaction + 'static,
     CfgEnv: Cfg<Spec = ScrollSpecId>,
     DB: Database,
 {
@@ -170,7 +183,7 @@ where
     }
 
     #[inline]
-    fn warm_addresses(&self) -> Box<impl Iterator<Item = Address>> {
+    fn warm_addresses(&self) -> &AddressSet {
         <PrecompilesMap as PrecompileProvider<
             Context<BlockEnv, TxEnv, CfgEnv, DB, Journal<DB>, Chain>,
         >>::warm_addresses(&self.inner)
@@ -195,7 +208,7 @@ mod tests {
     use revm::{
         context::{Cfg, CfgEnv},
         context_interface::cfg::gas,
-        precompile::{PrecompileError, PrecompileId, PrecompileResult},
+        precompile::{PrecompileHalt, PrecompileId, PrecompileResult},
         primitives::{hex, U256},
         Context,
     };
@@ -214,6 +227,7 @@ mod tests {
         precompile.call(PrecompileInput {
             data: input,
             gas,
+            reservoir: 0,
             caller,
             value: U256::ZERO,
             is_static: false,
@@ -353,6 +367,7 @@ mod tests {
         let output = call_dyn_precompile(precompile, Address::ZERO, address, &[], expected_gas)
             .unwrap_or_else(|err| panic!("{spec:?} precompile {address} failed: {err:?}"));
 
+        assert!(output.is_success());
         assert_eq!(output.gas_used, expected_gas, "{spec:?} precompile {address}");
 
         if expected_gas > 0 {
@@ -360,8 +375,11 @@ mod tests {
                 precompiles.get(&address).expect("expected precompile should be installed");
             let err =
                 call_dyn_precompile(precompile, Address::ZERO, address, &[], expected_gas - 1)
-                    .expect_err("precompile should reject gas below its expected cost");
-            assert_eq!(err, PrecompileError::OutOfGas, "{spec:?} precompile {address}");
+                    .expect("non-fatal halt")
+                    .halt_reason()
+                    .cloned()
+                    .expect("precompile should reject gas below its expected cost");
+            assert_eq!(err, PrecompileHalt::OutOfGas, "{spec:?} precompile {address}");
         }
     }
 
@@ -373,10 +391,13 @@ mod tests {
         let precompile =
             precompiles.get(&address).expect("expected precompile should be installed");
         let err = call_dyn_precompile(precompile, Address::ZERO, address, &[], u64::MAX)
-            .expect_err("precompile should be installed as a disabled placeholder");
+            .expect("non-fatal halt")
+            .halt_reason()
+            .cloned()
+            .expect("precompile should be installed as a disabled placeholder");
 
         assert!(
-            matches!(&err, PrecompileError::Other(msg) if msg.contains("NotImplemented")),
+            matches!(&err, PrecompileHalt::Other(msg) if msg.contains("NotImplemented")),
             "{spec:?} precompile {address} should be a disabled placeholder, got {err:?}"
         );
     }
@@ -521,8 +542,11 @@ mod tests {
                     &input,
                     transfer::GAS_COST - 1,
                 )
-                .expect_err("transfer precompile should reject gas below its expected cost");
-                assert_eq!(err, PrecompileError::OutOfGas);
+                .expect("non-fatal halt")
+                .halt_reason()
+                .cloned()
+                .expect("transfer precompile should reject gas below its expected cost");
+                assert_eq!(err, PrecompileHalt::OutOfGas);
             }
         }
     }
@@ -561,10 +585,10 @@ mod tests {
 
         let precompile =
             galileo().get(&addresses::RIPEMD160).expect("precompile exists before TSUKI");
-        let outcome = precompile.execute(&input, u64::MAX);
+        let outcome = precompile.execute(&input, u64::MAX, 0);
         assert!(matches!(
-            outcome,
-            Err(PrecompileError::Other(msg)) if msg.contains("NotImplemented")
+            outcome.unwrap().halt_reason(),
+            Some(PrecompileHalt::Other(msg)) if msg.contains("NotImplemented")
         ));
 
         let precompiles = tsuki();
@@ -586,7 +610,7 @@ mod tests {
         let outcome =
             call_dyn_precompile(precompile, Address::ZERO, addresses::RIPEMD160, &input, u64::MAX);
 
-        assert!(outcome.is_ok(), "32-byte input should be accepted");
+        assert!(outcome.unwrap().is_success(), "32-byte input should be accepted");
     }
 
     #[test]
@@ -600,8 +624,8 @@ mod tests {
             call_dyn_precompile(precompile, Address::ZERO, addresses::RIPEMD160, &input, u64::MAX);
 
         assert!(matches!(
-            outcome,
-            Err(PrecompileError::Other(msg)) if msg.contains("Ripemd160InputOverflow")
+            outcome.unwrap().halt_reason(),
+            Some(PrecompileHalt::Other(msg)) if msg.contains("Ripemd160InputOverflow")
         ));
     }
 
@@ -616,12 +640,12 @@ mod tests {
 
         // Euclid version should reject this input
         let precompile = euclid().get(&addresses::BN254_PAIRING).expect("precompile exists");
-        let outcome = precompile.execute(&input, u64::MAX);
-        assert!(outcome.is_err());
+        let outcome = precompile.execute(&input, u64::MAX, 0);
+        assert!(outcome.unwrap().is_halt());
 
         // Feynman version should accept this input
         let precompile = feynman().get(&addresses::BN254_PAIRING).expect("precompile exists");
-        let outcome = precompile.execute(&input, u64::MAX).expect("call succeeds");
+        let outcome = precompile.execute(&input, u64::MAX, 0).expect("call succeeds");
         assert_eq!(outcome.bytes, expected);
     }
 }

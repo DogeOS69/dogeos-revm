@@ -11,17 +11,16 @@ pub mod sha256 {
         precompile_not_implemented(PrecompileId::Sha256, addresses::SHA256);
 
     /// The bernoulli SHA256 precompile implementation with address.
-    pub const BERNOULLI: Precompile =
-        Precompile::new(PrecompileId::Sha256, addresses::SHA256, hash::sha256_run);
+    pub const BERNOULLI: Precompile = hash::SHA256;
 }
 
 pub mod ripemd160 {
     use super::*;
-    use revm::precompile::{Precompile, PrecompileError, PrecompileId};
+    use revm::precompile::{Precompile, PrecompileHalt, PrecompileId};
 
     /// The shanghai RIPEMD160 precompile is not implemented in the Shanghai hardfork.
     ///
-    /// This precompile is not implemented and will return `PrecompileError::Other("Precompile not
+    /// This precompile is not implemented and will return `PrecompileHalt::Other("Precompile not
     /// implemented".into())`.
     pub const SHANGHAI: Precompile =
         precompile_not_implemented(PrecompileId::Ripemd160, addresses::RIPEMD160);
@@ -37,13 +36,24 @@ pub mod ripemd160 {
     pub const TSUKI_LEN_LIMIT: usize = 32;
 
     /// The TSUKI RIPEMD160 is enabled.
-    pub const TSUKI: Precompile =
-        Precompile::new(PrecompileId::Ripemd160, addresses::RIPEMD160, |input, gas_limit| {
+    pub const TSUKI: Precompile = Precompile::new(
+        PrecompileId::Ripemd160,
+        addresses::RIPEMD160,
+        |input, gas_limit, reservoir| {
             if input.len() > TSUKI_LEN_LIMIT {
-                return Err(PrecompileError::Other(
-                    "Ripemd160InputOverflow: ripemd160 input overflow".into(),
+                return Ok(revm::precompile::PrecompileOutput::halt(
+                    PrecompileHalt::other_static(
+                        "Ripemd160InputOverflow: ripemd160 input overflow",
+                    ),
+                    reservoir,
                 ));
             }
-            hash::ripemd160_run(input, gas_limit)
-        });
+            Ok(revm::precompile::call_eth_precompile(
+                hash::ripemd160_run,
+                input,
+                gas_limit,
+                reservoir,
+            ))
+        },
+    );
 }

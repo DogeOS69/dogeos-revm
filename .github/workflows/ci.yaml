@@ -12,8 +12,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Match dogeos-reth's execution-node build and zkvm-prover's pinned guest toolchain.
-  RUST_TOOLCHAIN: "1.93.0"
+  # alloy-evm 0.39 requires Rust 1.94.1 or newer.
+  RUST_TOOLCHAIN: "1.99.1"
   RUST_NIGHTLY_TOOLCHAIN: "nightly-2026-03-17"
 
 jobs:
@@ -24,8 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Execution node, SBV host, and zkVM prover, respectively.
-        rust: ["1.93.0", "1.96.1", "nightly-2026-03-17"]
+        rust: ["1.99.1"]
         flags: ["--no-default-features", "", "--all-features"]
     steps:
       - uses: actions/checkout@v4

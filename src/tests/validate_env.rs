@@ -183,7 +183,7 @@ fn access_list_entries_are_charged_as_intrinsic_gas() -> ValidationResult {
     let with_access_list = handler.validate_initial_tx_gas(&mut evm)?;
 
     assert_eq!(
-        with_access_list.initial_gas - without_access_list.initial_gas,
+        with_access_list.initial_total_gas() - without_access_list.initial_total_gas(),
         2 * gas::ACCESS_LIST_ADDRESS + 2 * gas::ACCESS_LIST_STORAGE_KEY
     );
 
